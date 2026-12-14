@@ -15,23 +15,116 @@ Security model:
 import json
 import os
 import random
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 
-CONFIG_DIR = os.path.expanduser("~/.config/tg-opencode")
+def default_config_dir():
+    """Per-user data directory: XDG on Unix, APPDATA on Windows."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.join(
+            os.path.expanduser("~"), "AppData", "Roaming")
+        return os.path.join(base, "tg-opencode")
+    return os.path.expanduser("~/.config/tg-opencode")
+
+
+CONFIG_DIR = default_config_dir()
 TOKEN_FILE = os.path.join(CONFIG_DIR, "token", "token")
 STATE_FILE = os.path.join(CONFIG_DIR, "state.json")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 LOG_FILE = os.path.join(CONFIG_DIR, "bridge.log")
 WORKDIR = os.path.expanduser("~")
 FOLDER_HISTORY_LIMIT = 8
 BROWSER_PAGE_SIZE = 10
-OPENCODE = os.path.expanduser("~/.opencode/bin/opencode")
+
+
+def load_config():
+    """Read config.json; a missing or broken file means defaults."""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def opencode_candidates():
+    """Candidate opencode binary paths for this platform, best first."""
+    candidates = []
+    configured = load_config().get("opencode_bin")
+    if isinstance(configured, str) and configured:
+        candidates.append(configured)
+    env = os.environ.get("OPENCODE_BIN")
+    if env:
+        candidates.append(env)
+    found = shutil.which("opencode")
+    if found:
+        candidates.append(found)
+    home = os.path.expanduser("~")
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+        roaming = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+        program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        candidates += [
+            os.path.join(home, ".opencode", "bin", "opencode.exe"),
+            os.path.join(local, "opencode", "bin", "opencode.exe"),
+            os.path.join(roaming, "opencode", "bin", "opencode.exe"),
+            os.path.join(program_files, "opencode", "opencode.exe"),
+        ]
+    else:
+        candidates += [
+            os.path.join(home, ".opencode", "bin", "opencode"),
+            "/snap/bin/opencode",
+            "/usr/local/bin/opencode",
+            "/usr/bin/opencode",
+            "/opt/homebrew/bin/opencode",
+            os.path.join(home, ".local", "bin", "opencode"),
+            os.path.join(home, "bin", "opencode"),
+        ]
+    return candidates
+
+
+def find_opencode():
+    """First installed candidate; None when nothing is found."""
+    for candidate in opencode_candidates():
+        path = os.path.expanduser(candidate)
+        if os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK)):
+            return path
+    return None
+
+
+def opencode_binary():
+    binary = find_opencode()
+    if not binary:
+        raise RuntimeError(
+            "opencode binary not found; set \"opencode_bin\" in "
+            f"{CONFIG_FILE} or the OPENCODE_BIN environment variable")
+    return binary
+
+
+def path_label(path, fallback):
+    """Last path component; fallback for roots such as / or C:\\."""
+    return os.path.basename(os.path.normpath(path)) or fallback
+
+
+def is_hidden(name, path):
+    if name.startswith("."):
+        return True
+    if os.name == "nt":
+        try:
+            attributes = os.stat(path).st_file_attributes
+        except (AttributeError, OSError):
+            return False
+        return bool(attributes & stat.FILE_ATTRIBUTE_HIDDEN)
+    return False
 TG = "https://api.telegram.org/bot{token}/{method}"
 MAX_LEN = 4000
 
@@ -74,7 +167,10 @@ def main_keyboard():
 
 def log(message):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}"
-    print(line, flush=True)
+    try:
+        print(line, flush=True)
+    except (OSError, ValueError, UnicodeEncodeError):
+        pass  # pythonw has no console and redirected output may lack the codec
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
@@ -193,7 +289,7 @@ def folder_keyboard(state):
         # still reachable through the /folder <path> command.
         if len(data.encode("utf-8")) > 64:
             continue
-        label = os.path.basename(path.rstrip("/")) or path
+        label = path_label(path, path)
         rows.append([{"text": f"📁 {label}"[:64], "callback_data": data}])
     return {"inline_keyboard": rows} if rows else None
 
@@ -236,9 +332,9 @@ def browser_dirs(cwd, include_hidden=False):
         return [], str(error)
     dirs = []
     for name in entries:
-        if name.startswith(".") and not include_hidden:
-            continue
         path = os.path.join(cwd, name)
+        if not include_hidden and is_hidden(name, path):
+            continue
         if os.path.isdir(path):
             dirs.append((name, path))
     dirs.sort(key=lambda item: item[0].lower())
@@ -314,7 +410,8 @@ def browser_callback(data, state, tg, query):
             answer = "неверная страница"
     elif data == "bu":
         cwd = state.get("browser_cwd") or WORKDIR
-        state["browser_cwd"] = os.path.dirname(cwd.rstrip("/")) or "/"
+        parent = os.path.dirname(os.path.normpath(cwd))
+        state["browser_cwd"] = parent if parent != cwd else cwd
         state["browser_page"] = 0
     elif data == "bhome":
         state["browser_cwd"] = os.path.expanduser("~")
@@ -404,23 +501,41 @@ def chunk_text(text, size=MAX_LEN):
 # ── opencode ──────────────────────────────────────────────────────────────────
 
 
+def opencode_temp_dir():
+    """Directory for CLI output files (the CLI truncates a pipe)."""
+    if os.name != "nt" and os.path.isdir("/tmp/opencode"):
+        return "/tmp/opencode"
+    directory = os.path.join(tempfile.gettempdir(), "tg-opencode")
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError:
+        return None
+    return directory
+
+
 def oc(args, payload=None, timeout=120):
     """Call the opencode CLI in the project directory.
 
     The CLI truncates JSON written to a pipe, so stdout must go to a file;
     reading it back avoids "Unterminated string" on large session contexts.
     """
-    command = [OPENCODE] + args
+    command = [opencode_binary()] + args
     if payload is not None:
         command += ["--data", json.dumps(payload)]
-    temp_dir = "/tmp/opencode" if os.path.isdir("/tmp/opencode") else None
+    temp_dir = opencode_temp_dir()
     fd, out_path = tempfile.mkstemp(prefix="oc-out-", dir=temp_dir)
     os.close(fd)
+    run_kwargs = {}
+    if os.name == "nt":
+        # A scheduled task with pythonw must not flash console windows for
+        # every API call, including npm-style .cmd shims.
+        run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
         with open(out_path, "w", encoding="utf-8") as handle:
             result = subprocess.run(
                 command, cwd=WORKDIR, stdout=handle, stderr=subprocess.PIPE,
-                text=True, timeout=timeout,
+                text=True, encoding="utf-8", errors="replace",
+                timeout=timeout, **run_kwargs,
             )
         if result.returncode != 0:
             raise RuntimeError((result.stderr or "opencode api failed").strip()[:500])
@@ -540,7 +655,7 @@ def sessions_view(state, page=0):
         index = start + offset
         title = (session.get("title") or session["id"][:8])[:40]
         directory = (session.get("location") or {}).get("directory") or ""
-        project = os.path.basename(directory.rstrip("/")) or "—"
+        project = path_label(directory, "—")
         flag = "⏳" if session_is_running(session["id"]) else "✅"
         lines.append(f"{index + 1}. {flag} {title} · {project}")
         keyboard.append([{"text": f"{index + 1}. {title}"[:64],
@@ -875,10 +990,23 @@ def history_callback(data, state, tg, query):
 
 
 def run_privileged(action):
-    """poweroff/suspend: polkit allows it from the active local session.
+    """poweroff/suspend the local machine.
 
-    Falls back to passwordless sudo when someone adds a sudoers rule for it.
+    Linux: polkit allows it from the active local session; falls back to
+    passwordless sudo when someone adds a sudoers rule for it.
+    Windows: shutdown.exe for poweroff, powrprof.dll for suspend. The latter
+    may hibernate instead of sleep when hibernation is enabled.
     """
+    if os.name == "nt":
+        if action == "poweroff":
+            command = ["shutdown", "/s", "/t", "0"]
+        else:
+            command = ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"]
+        result = subprocess.run(command, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
+        if result.returncode == 0:
+            return True, " ".join(command)
+        return False, (result.stderr or result.stdout or "").strip()[:300]
     detail = ""
     for command in (["/usr/bin/systemctl", action],
                     ["sudo", "-n", "/usr/bin/systemctl", action]):
@@ -1256,10 +1384,20 @@ HELP = (
 
 
 def main():
+    os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
     token = read_token()
     tg = Telegram(token)
     state = load_state()
     lock = threading.Lock()
+    binary = find_opencode()
+    configured = load_config().get("opencode_bin")
+    if binary:
+        log(f"opencode binary: {binary}")
+        if isinstance(configured, str) and configured and configured != binary:
+            log(f"configured opencode_bin {configured!r} is missing; using {binary!r}")
+    else:
+        log("opencode binary not found; set opencode_bin in "
+            f"{CONFIG_FILE} or OPENCODE_BIN and restart")
     if not state.get("chat_id"):
         log(f"pairing required, code: {state['pair_code']}")
     me = tg.call("getMe")["result"]
@@ -1439,7 +1577,7 @@ def check_all_sessions_done(state, tg):
                 if reply:
                     break
         directory = (session.get("location") or {}).get("directory") or ""
-        project = os.path.basename(directory.rstrip("/")) or sid[:8]
+        project = path_label(directory, sid[:8])
         title = session.get("title") or sid[:8]
         lines = [f"✅ Готово · {project} · {title}"]
         if reply:
@@ -1545,3 +1683,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         log("bridge stopped")
         sys.exit(0)
+    except Exception:  # noqa: BLE001 - log crashes; pythonw has no console
+        log(f"bridge crashed:\n{traceback.format_exc()}")
+        sys.exit(1)

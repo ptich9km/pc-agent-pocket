@@ -15,6 +15,7 @@
 #   ./setup.sh -y              non-interactive (accept defaults)
 #   ./setup.sh --check         only run prerequisite checks, change nothing
 #   ./setup.sh --skip-token-check   do not validate the token against Telegram
+#   ./setup.sh --opencode-bin PATH  use PATH instead of autodetecting opencode
 #   ./setup.sh --uninstall     stop/remove the service and installed script
 #   ./setup.sh --uninstall --purge  also delete token, state and log
 set -euo pipefail
@@ -24,10 +25,11 @@ CONFIG_DIR="$HOME/.config/tg-opencode"
 TOKEN_DIR="$CONFIG_DIR/token"
 TOKEN_FILE="$TOKEN_DIR/token"
 STATE_FILE="$CONFIG_DIR/state.json"
+CONFIG_FILE="$CONFIG_DIR/config.json"
 LOG_FILE="$CONFIG_DIR/bridge.log"
 UNIT_NAME="tg-opencode.service"
 UNIT_DIR="$HOME/.config/systemd/user"
-OPENCODE_BIN="$HOME/.opencode/bin/opencode"
+OPENCODE_BIN_OPT=""
 
 ASSUME_YES=0
 CHECK_ONLY=0
@@ -47,6 +49,11 @@ while [[ $# -gt 0 ]]; do
         -y|--yes) ASSUME_YES=1 ;;
         --check) CHECK_ONLY=1 ;;
         --skip-token-check) SKIP_TOKEN_CHECK=1 ;;
+        --opencode-bin)
+            [[ $# -ge 2 && -n $2 ]] || { echo "ERROR: --opencode-bin needs a path" >&2; exit 1; }
+            OPENCODE_BIN_OPT=$2
+            shift
+            ;;
         --uninstall) UNINSTALL=1 ;;
         --purge) PURGE=1 ;;
         -h|--help) usage; exit 0 ;;
@@ -58,6 +65,33 @@ done
 say()  { printf '%s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+detect_opencode() {
+    # Print the first usable binary; empty when nothing is found.
+    # Order: inherited OPENCODE_BIN, PATH, then common install locations.
+    local candidate
+    if [[ -n ${OPENCODE_BIN:-} && -x ${OPENCODE_BIN:-} ]]; then
+        printf '%s\n' "$OPENCODE_BIN"
+        return 0
+    fi
+    if candidate=$(command -v opencode 2>/dev/null) && [[ -n $candidate && -x $candidate ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    for candidate in \
+        "$HOME/.opencode/bin/opencode" \
+        /snap/bin/opencode \
+        /usr/local/bin/opencode \
+        /usr/bin/opencode \
+        "$HOME/.local/bin/opencode" \
+        "$HOME/bin/opencode"; do
+        if [[ -x $candidate ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 0
+}
 
 ask() {
     # ask "question" -> returns 0 for yes (default), 1 for no
@@ -225,7 +259,7 @@ if [[ $UNINSTALL -eq 1 ]]; then
             say "ok: config directory removed"
         fi
     else
-        say "kept: token/state/log in $CONFIG_DIR (use --purge to remove them)"
+        say "kept: token/state/config/log in $CONFIG_DIR (use --purge to remove them)"
     fi
     exit 0
 fi
@@ -244,11 +278,34 @@ if ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else
 fi
 say "ok: $("$PYTHON_BIN" --version 2>&1) ($PYTHON_BIN)"
 
-if [[ -x "$OPENCODE_BIN" ]]; then
+if [[ -n $OPENCODE_BIN_OPT ]]; then
+    OPENCODE_BIN=$OPENCODE_BIN_OPT
+    if [[ ! -f $OPENCODE_BIN ]]; then
+        die "opencode binary not found: $OPENCODE_BIN"
+    fi
+    if [[ ! -x $OPENCODE_BIN ]]; then
+        die "opencode binary is not executable: $OPENCODE_BIN"
+    fi
+else
+    OPENCODE_BIN=$(detect_opencode)
+    if [[ -z $OPENCODE_BIN && $CHECK_ONLY -eq 0 && $ASSUME_YES -eq 0 && -t 0 ]]; then
+        read -r -p "opencode binary not found automatically. Path to opencode (empty to skip): " OPENCODE_BIN
+        if [[ -n $OPENCODE_BIN && ! -x $OPENCODE_BIN ]]; then
+            die "opencode binary not found or not executable: $OPENCODE_BIN"
+        fi
+    fi
+fi
+
+if [[ -n $OPENCODE_BIN ]]; then
+    OPENCODE_BIN=$("$PYTHON_BIN" -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$OPENCODE_BIN")
+fi
+
+if [[ -n $OPENCODE_BIN && -x $OPENCODE_BIN ]]; then
     say "ok: opencode binary at $OPENCODE_BIN"
 else
-    warn "opencode binary not found at $OPENCODE_BIN"
-    warn "the bridge will not be able to talk to OpenCode until it is installed there"
+    OPENCODE_BIN=""
+    warn "opencode binary not found; pass --opencode-bin PATH or install opencode"
+    warn "the bridge will not be able to talk to OpenCode until a path is configured"
 fi
 
 if [[ $CHECK_ONLY -eq 1 ]]; then
@@ -268,6 +325,31 @@ if [[ -f "$CONFIG_DIR/bridge.py" ]] && ! cmp -s "$SCRIPT_DIR/bridge.py" "$CONFIG
 fi
 install -m 755 "$SCRIPT_DIR/bridge.py" "$CONFIG_DIR/bridge.py"
 say "ok: installed $CONFIG_DIR/bridge.py"
+
+# Remember the binary path for the installed bridge. config.json is read at
+# runtime, so autodetection still works when the entry is missing or stale.
+say "== OpenCode binary path =="
+if [[ -n $OPENCODE_BIN ]]; then
+    "$PYTHON_BIN" - "$CONFIG_FILE" "$OPENCODE_BIN" <<'PY'
+import json, sys
+
+path, binary = sys.argv[1], sys.argv[2]
+try:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+except (OSError, ValueError):
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+data["opencode_bin"] = binary
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(data, handle, indent=2)
+    handle.write("\n")
+PY
+    say "ok: saved opencode_bin to $CONFIG_FILE"
+else
+    say "no path configured; the bridge will autodetect opencode at runtime"
+fi
 
 # ── 3. bot token ─────────────────────────────────────────────────────────────
 

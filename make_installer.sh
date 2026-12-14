@@ -11,7 +11,7 @@ NAME="pc-agent-pocket"
 VERSION="1.0.0"
 OUT="dist"
 
-for file in bridge.py setup.sh run.sh README.md; do
+for file in bridge.py setup.sh run.sh setup.ps1 run.ps1 install.cmd run.cmd README.md; do
     [[ -f $file ]] || { echo "ERROR: missing $file" >&2; exit 1; }
 done
 bash -n setup.sh
@@ -19,7 +19,8 @@ bash -n run.sh
 
 mkdir -p "$OUT"
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/${NAME}-build.XXXXXX")
-trap 'rm -rf "$STAGE"' EXIT
+WIN_STAGE=$(mktemp -d "${TMPDIR:-/tmp}/${NAME}-win.XXXXXX")
+trap 'rm -rf "$STAGE" "$WIN_STAGE"' EXIT
 
 mkdir "$STAGE/$NAME"
 cp -p bridge.py setup.sh run.sh README.md "$STAGE/$NAME/"
@@ -28,6 +29,27 @@ chmod +x "$STAGE/$NAME/setup.sh" "$STAGE/$NAME/run.sh"
 ARCHIVE="$OUT/$NAME-$VERSION-linux.tar.gz"
 tar --owner=0 --group=0 --numeric-owner -czf "$ARCHIVE" -C "$STAGE" "$NAME"
 echo "built: $ARCHIVE"
+
+# Windows package: unzip and run install.cmd (PowerShell installer).
+mkdir "$WIN_STAGE/$NAME"
+cp -p bridge.py setup.ps1 run.ps1 install.cmd run.cmd README.md "$WIN_STAGE/$NAME/"
+ZIP="$OUT/$NAME-$VERSION-windows.zip"
+ZIP_ABS="$PWD/$ZIP"
+if command -v zip >/dev/null 2>&1; then
+    (cd "$WIN_STAGE" && zip -qr "$ZIP_ABS" "$NAME")
+else
+    python3 - "$WIN_STAGE" "$ZIP" <<'PY'
+import os, sys, zipfile
+
+stage, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+    for dirpath, _, filenames in os.walk(stage):
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            archive.write(full, os.path.relpath(full, stage))
+PY
+fi
+echo "built: $ZIP"
 
 # Self-extracting installer: shell header + the same tar.gz as payload.
 RUN="$OUT/$NAME-$VERSION-linux.run"
