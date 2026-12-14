@@ -214,6 +214,7 @@ def default_state():
         "notify_done": True,
         "notify_all": False,
         "session_cursors": {},
+        "permission_sessions": {},
         "active_forms": [],
         "notified_forms": [],
     }
@@ -593,6 +594,44 @@ def prompt(session_id, text):
     return oc(["api", "post", f"/api/session/{session_id}/prompt"], {"text": text})
 
 
+def is_not_found(error):
+    """True when the OpenCode API answered 404 (missing session or route)."""
+    text = str(error).lower()
+    return "404" in text or "not found" in text
+
+
+def forget_session(state, session_id):
+    """Drop everything pinned to a session that no longer exists."""
+    state["session_id"] = None
+    state["last_message_id"] = None
+    state["session_cursors"].pop(session_id, None)
+    state["job"] = None
+    state["active_forms"] = [form for form in state.get("active_forms") or []
+                             if form.get("session") != session_id]
+    save_state(state)
+
+
+def send_task(state, text):
+    """Prompt the pinned session, recreating it once when it is gone.
+
+    A session can disappear (deleted elsewhere, moved, or an OpenCode
+    reinstall). The prompt endpoint then answers 404, and without a reset every
+    later message fails the same way until state.json is edited by hand.
+    """
+    session_id = ensure_session(state)
+    try:
+        prompt(session_id, text)
+        return session_id
+    except RuntimeError as error:
+        if not is_not_found(error):
+            raise
+        log(f"session {session_id} is gone ({error}); creating a new one")
+        forget_session(state, session_id)
+        session_id = ensure_session(state)
+        prompt(session_id, text)
+        return session_id
+
+
 def messages(session_id):
     data = oc(["api", "get", f"/api/session/{session_id}/message"])
     return data.get("data") or []
@@ -757,9 +796,19 @@ def format_count(value):
     return f"{int(value or 0):,}"
 
 
-def pending_permissions():
+def pending_permissions(location=None):
+    """Pending permission requests for a location.
+
+    The API scopes the list by location, and the CLI ignores deepObject
+    --param flags, so the query string is part of the path. Without it the
+    server answers for its default location (the home directory), hiding the
+    requests of the project the session actually runs in.
+    """
+    path = "/api/permission/request"
+    if location:
+        path += "?" + urllib.parse.urlencode({"location[directory]": location})
     try:
-        return oc(["api", "get", "/api/permission/request"]).get("data") or []
+        return oc(["api", "get", path]).get("data") or []
     except Exception as error:  # noqa: BLE001
         log(f"permission poll failed: {error}")
         return []
@@ -775,7 +824,7 @@ def session_forms(session_id):
         return oc(["api", "get", f"/api/session/{session_id}/form"]).get("data") or []
     except Exception as error:  # noqa: BLE001 - form polling is best effort
         log(f"form poll failed: {error}")
-        return []
+        return None
 
 
 def reply_form(session_id, form_id, answer):
@@ -783,12 +832,61 @@ def reply_form(session_id, form_id, answer):
               {"answer": answer})
 
 
+def form_field(entry, key):
+    return next((field for field in entry.get("fields") or []
+                 if field.get("key") == key), None)
+
+
+def form_complete(entry):
+    """Every required field has an answer (hidden/external fields excepted)."""
+    for field in entry.get("fields") or []:
+        if field.get("hidden") or field.get("type") == "external":
+            continue
+        if not field.get("required", True):
+            continue
+        value = (entry.get("answers") or {}).get(field.get("key"))
+        if value is None or value == "" or value == []:
+            return False
+    return True
+
+
+def form_needs_submit(entry):
+    """Multiselect answers are collected over several clicks by design."""
+    return any(field.get("type") == "multiselect"
+               for field in entry.get("fields") or [])
+
+
+def close_form(state, entry):
+    state["active_forms"] = [item for item in state.get("active_forms") or []
+                             if item.get("token") != entry.get("token")]
+    save_state(state)
+
+
+def submit_form(state, entry):
+    """Send the collected answers; OpenCode settles a form on the first reply.
+
+    That is why the bridge must collect every field before replying: a partial
+    answer closes the form and the remaining questions are lost.
+    """
+    try:
+        reply_form(entry["session"], entry["id"], entry["answers"])
+    except Exception as error:  # noqa: BLE001 - keep the bot alive on bad data
+        log(f"form reply failed: {entry.get('id')}: {error}")
+        if is_not_found(error) or "already settled" in str(error).lower():
+            close_form(state, entry)
+            return False, "Вопрос уже закрыт"
+        return False, f"Не удалось ответить: {error}"
+    close_form(state, entry)
+    log(f"form answered: {entry['id']} session={entry['session']}")
+    return True, "Ответ отправлен"
+
+
 def form_choices(form):
     """Flatten a form's simple fields into (key, value, label) buttons."""
     choices = []
     for field in form.get("fields") or []:
         key = field.get("key")
-        if not key:
+        if not key or field.get("hidden") or field.get("type") == "external":
             continue
         title = field.get("title") or key
         if field.get("type") == "boolean":
@@ -802,9 +900,17 @@ def form_choices(form):
 
 def forms_keyboard(entry):
     rows = []
-    for index, (_, _, label) in enumerate(entry["choices"][:12]):
-        rows.append([{"text": label[:64],
+    for index, (key, value, label) in enumerate(entry["choices"][:12]):
+        field = form_field(entry, key) or {}
+        answer = entry["answers"].get(key)
+        if field.get("type") == "multiselect":
+            selected = value in (answer or [])
+        else:
+            selected = answer is not None and answer == value
+        rows.append([{"text": ("✓ " if selected else "") + label[:62],
                       "callback_data": f"fm:{entry['token']}:{index}"}])
+    if form_complete(entry):
+        rows.append([{"text": "✅ Отправить", "callback_data": f"fs:{entry['token']}"}])
     rows.append([{"text": "❌ Закрыть", "callback_data": f"fx:{entry['token']}"}])
     return {"inline_keyboard": rows}
 
@@ -817,7 +923,15 @@ def relay_forms(state, tg):
         return
     notified = set(state.get("notified_forms") or [])
     active = state.setdefault("active_forms", [])
-    for form in session_forms(session_id):
+    forms = session_forms(session_id)
+    if forms is None:
+        return
+    # Drop buttons of forms that are no longer pending (answered elsewhere or
+    # cancelled by the agent) so /form never lists dead questions.
+    pending_ids = {form.get("id") for form in forms}
+    active[:] = [item for item in active
+                 if item.get("session") != session_id or item.get("id") in pending_ids]
+    for form in forms:
         form_id = form.get("id")
         if not form_id or form_id in notified:
             continue
@@ -833,13 +947,23 @@ def relay_forms(state, tg):
             "title": form.get("title") or "Вопрос",
             "choices": form_choices(form),
             "answers": {},
-            "fields": [{"key": f.get("key"), "title": f.get("title") or f.get("key"),
-                        "type": f.get("type")}
-                       for f in form.get("fields") or []],
+            "fields": [{"key": f.get("key"),
+                        "title": f.get("title") or f.get("key"),
+                        "type": f.get("type") or "string",
+                        "required": bool(f.get("required", True)),
+                        "hidden": bool(f.get("hidden")),
+                        "url": f.get("url")}
+                       for f in form.get("fields") or [] if f.get("key")],
         }
         active.append(entry)
         lines = [f"❓ {entry['title']}"]
-        lines.extend(f"  · {f['title']} ({f['type']})" for f in entry["fields"])
+        for field in entry["fields"]:
+            if field.get("hidden"):
+                continue
+            line = f"  · {field['title']} ({field['type']})"
+            if field.get("type") == "external" and field.get("url"):
+                line += f": {field['url']}"
+            lines.append(line)
         lines.append(f"Ответ: /form {token} <ключ>=<значение> или кнопки ниже")
         tg.send(chat_id, "\n".join(lines), forms_keyboard(entry) if entry["choices"] else None)
         log(f"form relayed: {form_id} token={token}")
@@ -853,8 +977,8 @@ def find_form(state, token):
 
 
 def form_callback(data, state, tg, query):
-    """Handle form buttons: fm:<token>:<choice> and fx:<token>."""
-    if not data.startswith(("fm:", "fx:")):
+    """Handle form buttons: fm:<token>:<choice>, fs:<token>, fx:<token>."""
+    if not data.startswith(("fm:", "fs:", "fx:")):
         return False
     chat_id = query["message"]["chat"]["id"]
     message_id = query["message"]["message_id"]
@@ -875,18 +999,34 @@ def form_callback(data, state, tg, query):
         })
         return True
     try:
-        index = int(data.split(":", 2)[2])
-        key, value, label = entry["choices"][index]
-        entry["answers"][key] = value
-        reply_form(entry["session"], entry["id"], entry["answers"])
-        entry["choices"].pop(index)
-        answer = f"Ответ отправлен: {label}"
-        if not entry["choices"]:
-            state["active_forms"] = [item for item in state["active_forms"]
-                                     if item.get("token") != token]
-        save_state(state)
+        if data.startswith("fs:"):
+            if not form_complete(entry):
+                tg.call("answerCallbackQuery", {"callback_query_id": query["id"],
+                                                "text": "не все поля заполнены"})
+                return True
+            ok, answer = submit_form(state, entry)
+        else:
+            index = int(data.split(":", 2)[2])
+            key, value, label = entry["choices"][index]
+            field = form_field(entry, key) or {}
+            if field.get("type") == "multiselect":
+                selected = list(entry["answers"].get(key) or [])
+                if value in selected:
+                    selected.remove(value)
+                else:
+                    selected.append(value)
+                entry["answers"][key] = selected
+                answer = "выбрано: " + ", ".join(selected) if selected else "снято"
+            else:
+                entry["answers"][key] = value
+                answer = "принято"
+            if form_complete(entry) and not form_needs_submit(entry):
+                ok, answer = submit_form(state, entry)
+            else:
+                save_state(state)
+                ok = True
         tg.call("answerCallbackQuery", {"callback_query_id": query["id"], "text": answer})
-        if entry["choices"]:
+        if find_form(state, token):
             tg.call("editMessageReplyMarkup", {
                 "chat_id": chat_id, "message_id": message_id,
                 "reply_markup": forms_keyboard(entry),
@@ -896,11 +1036,12 @@ def form_callback(data, state, tg, query):
                 "chat_id": chat_id, "message_id": message_id,
                 "reply_markup": {"inline_keyboard": []},
             })
-            tg.send(chat_id, answer)
+            if ok:
+                tg.send(chat_id, answer)
     except Exception as error:  # noqa: BLE001 - keep the bot alive on bad form data
-        log(f"form reply failed: {error}")
+        log(f"form callback failed: {error}")
         tg.call("answerCallbackQuery", {"callback_query_id": query["id"],
-                                        "text": "не удалось ответить"})
+                                        "text": "не удалось"})
     return True
 
 
@@ -1208,14 +1349,32 @@ def handle_command(text, state, tg, chat_id):
                 token, _, pair = request.partition(" ")
                 key, separator, value = pair.partition("=")
                 entry = find_form(state, token)
-                if not entry or not separator:
+                field = form_field(entry, key.strip()) if entry else None
+                if not entry or not separator or not field:
                     tg.send(chat_id, "Формат: /form <токен> <ключ>=<значение>")
                 else:
                     try:
-                        entry["answers"][key.strip()] = value.strip()
-                        reply_form(entry["session"], entry["id"], entry["answers"])
+                        if field.get("type") == "multiselect":
+                            answer = [item.strip() for item in value.split(",")
+                                      if item.strip()]
+                        elif field.get("type") == "boolean":
+                            answer = value.strip().lower() in ("1", "true", "yes",
+                                                               "да", "on")
+                        elif field.get("type") == "integer":
+                            answer = int(value)
+                        elif field.get("type") == "number":
+                            answer = float(value)
+                        else:
+                            answer = value.strip()
+                        entry["answers"][key.strip()] = answer
                         save_state(state)
-                        tg.send(chat_id, f"Ответ отправлен: {key.strip()}")
+                        if form_complete(entry) and not form_needs_submit(entry):
+                            _, text = submit_form(state, entry)
+                        else:
+                            text = f"Ответ сохранён: {key.strip()}"
+                        tg.send(chat_id, text)
+                    except ValueError:
+                        tg.send(chat_id, f"Неверное значение для поля {key.strip()}")
                     except Exception as error:  # noqa: BLE001
                         tg.send(chat_id, f"Не удалось ответить: {error}")
     elif command == "/compact":
@@ -1456,16 +1615,29 @@ def main():
                                                     "text": "неизвестное действие"})
                     continue
                 _, request_id, decision = data.split(":", 2)
-                session_id = state.get("session_id")
+                # A request belongs to the session that asked for it, which may
+                # differ from the pinned one after /new, /sessions or /folder.
+                sessions = state.setdefault("permission_sessions", {})
+                session_id = sessions.get(request_id) or state.get("session_id")
                 try:
                     reply_permission(session_id, request_id, decision)
                     tg.call("answerCallbackQuery", {"callback_query_id": query["id"],
                                                     "text": decision})
-                    log(f"permission {request_id} -> {decision}")
+                    log(f"permission {request_id} -> {decision} (session {session_id})")
+                    try:
+                        tg.call("editMessageReplyMarkup", {
+                            "chat_id": chat_id,
+                            "message_id": query["message"]["message_id"],
+                            "reply_markup": {"inline_keyboard": []},
+                        })
+                    except Exception as error:  # noqa: BLE001 - cosmetic cleanup only
+                        log(f"permission keyboard cleanup failed: {error}")
                 except Exception as error:  # noqa: BLE001
-                    tg.call("answerCallbackQuery", {"callback_query_id": query["id"],
-                                                    "text": "не удалось"})
-                    log(f"permission reply failed: {error}")
+                    stale = is_not_found(error) or "not found" in str(error).lower()
+                    tg.call("answerCallbackQuery", {
+                        "callback_query_id": query["id"],
+                        "text": "запрос уже неактуален" if stale else "не удалось"})
+                    log(f"permission reply failed: {session_id} {request_id}: {error}")
                 continue
 
             message = update.get("message") or {}
@@ -1480,14 +1652,14 @@ def main():
                 log(f"ignored unpaired message from {chat_id}")
                 continue
 
-            session_id = ensure_session(state)
             try:
-                prompt(session_id, text)
+                session_id = send_task(state, text)
                 log(f"prompt -> {session_id}: {text[:120]!r}")
                 if state.get("notify_done", True):
                     state["job"] = {"session": session_id, "started": int(time.time() * 1000)}
                     save_state(state)
             except Exception as error:  # noqa: BLE001
+                log(f"prompt failed: {error}")
                 tg.send(chat_id, f"Не удалось отправить задачу: {error}")
                 continue
 
@@ -1657,24 +1829,37 @@ def relay_permissions(state, tg):
     chat_id = state.get("chat_id")
     if not chat_id:
         return
+    # Requests are scoped to a location: ask for the project directory, not
+    # the home directory the CLI runs in.
+    location = state.get("workdir") or WORKDIR
     notified = set(state.get("notified_permissions") or [])
-    for request in pending_permissions():
+    sessions = state.setdefault("permission_sessions", {})
+    current = state.get("session_id")
+    for request in pending_permissions(location):
         request_id = request.get("id")
         if not request_id or request_id in notified:
             continue
+        session_id = request.get("sessionID")
+        if session_id:
+            sessions[request_id] = session_id
         keyboard = {"inline_keyboard": [[
             {"text": "Разрешить", "callback_data": f"perm:{request_id}:once"},
             {"text": "Всегда", "callback_data": f"perm:{request_id}:always"},
             {"text": "Отклонить", "callback_data": f"perm:{request_id}:reject"},
         ]]}
+        where = ""
+        if session_id and session_id != current:
+            where = f"\nсессия: {session_id}"
         tg.send(chat_id,
                 f"Нужно разрешение: {request.get('action')}\n{request.get('message') or ''}\n"
-                f"{', '.join(request.get('resources') or [])[:500]}",
+                f"{', '.join(request.get('resources') or [])[:500]}{where}",
                 keyboard)
         notified.add(request_id)
         state["notified_permissions"] = sorted(notified)[-100:]
         save_state(state)
-        log(f"permission requested {request_id} {request.get('action')}")
+        log(f"permission requested {request_id} {request.get('action')} "
+            f"session={session_id}")
+    state["permission_sessions"] = dict(list(sessions.items())[-100:])
 
 
 if __name__ == "__main__":
