@@ -134,10 +134,11 @@ BOT_COMMANDS = [
     {"command": "context", "description": "Модель, токены, кэш, стоимость"},
     {"command": "sessions", "description": "Список сессий и переключение"},
     {"command": "model", "description": "Модель: посмотреть или сменить"},
+    {"command": "effort", "description": "Усилие модели (reasoning-токены)"},
     {"command": "agent", "description": "Агент: посмотреть или сменить"},
     {"command": "history", "description": "История, откат и fork"},
     {"command": "form", "description": "Ответы на вопросы агента"},
-    {"command": "compact", "description": "Сжать контекст (/compact confirm)"},
+    {"command": "compact", "description": "Сжать контекст сессии"},
     {"command": "folder", "description": "Сменить папку проекта"},
     {"command": "browse", "description": "Обзор папок"},
     {"command": "menu", "description": "Показать кнопки меню"},
@@ -781,9 +782,12 @@ def compact_session(session_id):
     return oc(["api", "post", f"/api/session/{session_id}/compact"], {})
 
 
-def set_session_model(session_id, provider_id, model_id):
+def set_session_model(session_id, provider_id, model_id, variant=None):
+    payload = {"providerID": provider_id, "id": model_id}
+    if variant:
+        payload["variant"] = variant
     return oc(["api", "post", f"/api/session/{session_id}/model"],
-              {"model": {"providerID": provider_id, "id": model_id}})
+              {"model": payload})
 
 
 def model_ref(model):
@@ -792,27 +796,44 @@ def model_ref(model):
     return f"{model.get('providerID', '?')}/{model.get('id', '?')}"
 
 
-def apply_session_model(state, session_id, provider_id, model_id):
+def model_variant(model):
+    """Reasoning-effort variant of a session model ('default' = none set)."""
+    variant = (model or {}).get("variant")
+    return None if variant in (None, "", "default") else variant
+
+
+def model_full_ref(model):
+    """Reference including the reasoning-effort variant, when one is set."""
+    variant = model_variant(model)
+    return f"{model_ref(model)} · {variant}" if variant else model_ref(model)
+
+
+def apply_session_model(state, session_id, provider_id, model_id, variant=None):
     """Set the session model, remember our own switch, and read back the result.
 
     The read-back prevents an optimistic echo: OpenCode is the source of truth
     and may normalize or reject a requested model. The pending marker lets the
     relay consume the resulting model-switched message without notifying the
-    chat about our own click a second time.
+    chat about our own click a second time. A variant-only switch emits the
+    same message, so the marker carries the full reference with the variant.
+    Switching the model without a variant resets the effort to the default.
     """
-    requested = model_ref({"providerID": provider_id, "id": model_id})
-    current = model_ref(session_info(session_id).get("model"))
-    if current != requested:
-        state["pending_model_switch"] = {"session": session_id, "model": requested}
-        save_state(state)
+    request = {"providerID": provider_id, "id": model_id}
+    if variant:
+        request["variant"] = variant
+    requested = model_full_ref(request)
+    current = model_full_ref(session_info(session_id).get("model"))
+    if current == requested:
+        return requested, current
+    state["pending_model_switch"] = {"session": session_id, "model": requested}
+    save_state(state)
     try:
-        set_session_model(session_id, provider_id, model_id)
+        set_session_model(session_id, provider_id, model_id, variant)
     except Exception:
-        if current != requested:
-            state["pending_model_switch"] = None
-            save_state(state)
+        state["pending_model_switch"] = None
+        save_state(state)
         raise
-    actual = model_ref(session_info(session_id).get("model"))
+    actual = model_full_ref(session_info(session_id).get("model"))
     if actual != requested:
         state["pending_model_switch"] = None
         save_state(state)
@@ -836,8 +857,8 @@ def handle_model_switched(state, tg, lock, chat_id, session_id, message):
     changes the model Telegram talks to. Suppress the event when it was caused
     by a bridge request recorded in pending_model_switch.
     """
-    new_ref = model_ref(message.get("model"))
-    old_ref = model_ref(message.get("previous"))
+    new_ref = model_full_ref(message.get("model"))
+    old_ref = model_full_ref(message.get("previous"))
     with lock:
         pending = state.get("pending_model_switch") or {}
         if pending.get("session") == session_id and pending.get("model") == new_ref:
@@ -931,7 +952,7 @@ def models_view(state, session_id, page=0):
     page = min(max(0, int(page or 0)), pages - 1)
     start = page * page_size
     lines = [
-        f"Текущая модель: {current_ref}",
+        f"Текущая модель: {model_full_ref(current)}",
         f"Моделей: {len(models)} · страница {page + 1}/{pages}",
         "Выберите модель кнопкой или: /model set <providerID>/<modelID>",
         "",
@@ -966,7 +987,7 @@ def models_view(state, session_id, page=0):
 
 def model_callback(data, state, tg, query):
     """Handle model-list button presses; returns True when handled."""
-    if not data.startswith(("ms:", "mp:")):
+    if not data.startswith(("ms:", "mp:", "ev:")):
         return False
     chat_id = query["message"]["chat"]["id"]
     message_id = query["message"]["message_id"]
@@ -999,6 +1020,32 @@ def model_callback(data, state, tg, query):
                 log(f"model callback edit failed: {error}")
                 tg.send(chat_id, text, keyboard)
         return True
+    if data.startswith("ev:"):
+        # Variant callbacks carry the effort id directly; it is short and
+        # stays valid even when the catalog order changes between renders.
+        variant_id = data.split(":", 1)[1]
+        try:
+            requested, actual = apply_session_variant(state, session_id, variant_id)
+            text = f"Усилие: {actual}"
+            if actual != requested:
+                text = (f"Запрошено: {requested}\n"
+                        "Сессия использует другой уровень усилия.")
+            answer = "ok"
+            log(f"effort switch {session_id} -> {actual}")
+        except Exception as error:  # noqa: BLE001
+            text = f"Не удалось задать усилие: {error}"
+            answer = "ошибка"
+        tg.call("answerCallbackQuery", {
+            "callback_query_id": query["id"], "text": answer})
+        try:
+            tg.call("editMessageText", {
+                "chat_id": chat_id, "message_id": message_id,
+                "text": text, "reply_markup": {"inline_keyboard": []},
+            })
+        except Exception as error:  # noqa: BLE001
+            log(f"effort callback edit failed: {error}")
+            tg.send(chat_id, text)
+        return True
     try:
         models = selected_models()
         item = models[int(data.split(":", 1)[1])]
@@ -1028,6 +1075,59 @@ def model_callback(data, state, tg, query):
         log(f"model select edit failed: {error}")
         tg.send(chat_id, text)
     return True
+
+
+def model_variants(provider_id, model_id):
+    """Reasoning-effort variants of a model from the live catalog ([] = none)."""
+    for item in available_models():
+        if (item.get("providerID") == provider_id
+                and item.get("id") == model_id):
+            return item.get("variants") or []
+    return []
+
+
+def apply_session_variant(state, session_id, variant_id):
+    """Set the reasoning-effort variant of the current session model.
+
+    The server accepts any variant string silently, so the id is checked
+    against the model catalog first; an unknown id would otherwise poison
+    every following request. Returns (requested, actual) full references.
+    """
+    current = session_info(session_id).get("model") or {}
+    provider_id = current.get("providerID") or ""
+    model_id = current.get("id") or ""
+    variants = [entry.get("id") for entry in model_variants(provider_id, model_id)
+                if entry.get("id")]
+    if not variants:
+        raise ValueError(f"у {provider_id}/{model_id} нет уровней усилия")
+    if variant_id not in variants:
+        raise ValueError("доступны: " + ", ".join(variants))
+    return apply_session_model(state, session_id, provider_id, model_id,
+                               variant=variant_id)
+
+
+def effort_view(state, session_id):
+    """Build (text, keyboard) for the reasoning-effort picker."""
+    current = session_info(session_id).get("model") or {}
+    provider_id = current.get("providerID") or ""
+    model_id = current.get("id") or ""
+    variants = [entry.get("id") for entry in model_variants(provider_id, model_id)
+                if entry.get("id")]
+    active = model_variant(current)
+    if not variants:
+        return (f"Модель: {model_full_ref(current)}\n"
+                "У этой модели нет уровней усилия."), None
+    lines = [
+        f"Модель: {model_ref(current)}",
+        f"Усилие: {active or 'по умолчанию'}",
+        f"Уровни: {', '.join(variants)}",
+        "Выберите уровень кнопкой или: /effort <id>",
+    ]
+    keyboard = {"inline_keyboard": [[{
+        "text": ("✓ " if entry == active else "") + entry,
+        "callback_data": f"ev:{entry}",
+    } for entry in variants]]}
+    return "\n".join(lines), keyboard
 
 
 def set_session_agent(session_id, agent):
@@ -1542,6 +1642,29 @@ def handle_command(text, state, tg, chat_id):
                     tg.send(chat_id, text, keyboard)
                 except Exception as error:  # noqa: BLE001
                     tg.send(chat_id, f"Не удалось получить модели: {error}")
+    elif command == "/effort":
+        if not session_id:
+            tg.send(chat_id, "Сессии ещё нет.")
+        else:
+            request = argument.strip().split()[0] if argument.strip() else ""
+            if request:
+                try:
+                    requested, actual = apply_session_variant(
+                        state, session_id, request)
+                    text = f"Усилие: {actual}"
+                    if actual != requested:
+                        text = (f"Запрошено: {requested}\n"
+                                "Сессия использует другой уровень усилия.")
+                    tg.send(chat_id, text)
+                    log(f"effort switch {session_id} -> {actual}")
+                except Exception as error:  # noqa: BLE001
+                    tg.send(chat_id, f"Не удалось задать усилие: {error}")
+            else:
+                try:
+                    text, keyboard = effort_view(state, session_id)
+                    tg.send(chat_id, text, keyboard)
+                except Exception as error:  # noqa: BLE001
+                    tg.send(chat_id, f"Не удалось получить уровни: {error}")
     elif command == "/agent":
         if not session_id:
             tg.send(chat_id, "Сессии ещё нет.")
@@ -1612,10 +1735,9 @@ def handle_command(text, state, tg, chat_id):
                     except Exception as error:  # noqa: BLE001
                         tg.send(chat_id, f"Не удалось ответить: {error}")
     elif command == "/compact":
+        # Compaction runs immediately; "confirm" stays as a no-op alias.
         if not session_id:
             tg.send(chat_id, "Сессии ещё нет.")
-        elif argument.strip() not in ("confirm", "compact"):
-            tg.send(chat_id, "Подтвердите: /compact confirm")
         else:
             try:
                 result = compact_session(session_id)
@@ -1756,10 +1878,11 @@ HELP = (
     "/context — модель, токены, кэш и стоимость сессии\n"
     "/sessions [страница] — список сессий и переключение\n"
     "/model [страница|set provider/id] — список моделей кнопками или смена\n"
+    "/effort [id] — уровень усилия модели кнопками (меньше усилия — меньше токенов)\n"
     "/agent [имя] — посмотреть или сменить агента\n"
     "/history [n] — история с откатом и fork\n"
     "/form [токен ключ=значение] — ответ на вопрос агента\n"
-    "/compact confirm — сжать контекст сессии\n"
+    "/compact — сжать контекст сессии (сводка вместо полной истории)\n"
     "/notify on|off — уведомление о своей задаче\n"
     "/notify all — уведомления по всем сессиям (по умолчанию выкл)\n"
     "/menu — показать кнопки меню\n"
