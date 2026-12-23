@@ -15,6 +15,7 @@ Security model:
 import json
 import os
 import random
+import re
 import shutil
 import stat
 import subprocess
@@ -217,6 +218,7 @@ def default_state():
         "permission_sessions": {},
         "active_forms": [],
         "notified_forms": [],
+        "pending_model_switch": None,
     }
 
 
@@ -604,6 +606,7 @@ def forget_session(state, session_id):
     """Drop everything pinned to a session that no longer exists."""
     state["session_id"] = None
     state["last_message_id"] = None
+    state["pending_model_switch"] = None
     state["session_cursors"].pop(session_id, None)
     state["job"] = None
     state["active_forms"] = [form for form in state.get("active_forms") or []
@@ -725,6 +728,7 @@ def select_session(state, session_id):
     state["session_id"] = session_id
     state["last_message_id"] = None
     state["job"] = None
+    state["pending_model_switch"] = None
     save_state(state)
     log(f"attached session {session_id} in {state.get('workdir')}")
     return f"Сессия: {session_id}\nПапка: {state.get('workdir')}"
@@ -782,10 +786,248 @@ def set_session_model(session_id, provider_id, model_id):
               {"model": {"providerID": provider_id, "id": model_id}})
 
 
+def model_ref(model):
+    """Readable provider/model reference for a session model object."""
+    model = model or {}
+    return f"{model.get('providerID', '?')}/{model.get('id', '?')}"
+
+
+def apply_session_model(state, session_id, provider_id, model_id):
+    """Set the session model, remember our own switch, and read back the result.
+
+    The read-back prevents an optimistic echo: OpenCode is the source of truth
+    and may normalize or reject a requested model. The pending marker lets the
+    relay consume the resulting model-switched message without notifying the
+    chat about our own click a second time.
+    """
+    requested = model_ref({"providerID": provider_id, "id": model_id})
+    current = model_ref(session_info(session_id).get("model"))
+    if current != requested:
+        state["pending_model_switch"] = {"session": session_id, "model": requested}
+        save_state(state)
+    try:
+        set_session_model(session_id, provider_id, model_id)
+    except Exception:
+        if current != requested:
+            state["pending_model_switch"] = None
+            save_state(state)
+        raise
+    actual = model_ref(session_info(session_id).get("model"))
+    if actual != requested:
+        state["pending_model_switch"] = None
+        save_state(state)
+    return requested, actual
+
+
+def model_switch_reply(requested, actual, name=""):
+    """Message shown after /model set or a keyboard model selection."""
+    lines = [f"Модель: {actual}"]
+    if name and actual == requested:
+        lines[0] += f" — {name}"
+    if actual != requested:
+        lines.append(f"Запрошено: {requested} (сессия использует другую модель)")
+    return "\n".join(lines)
+
+
+def handle_model_switched(state, tg, lock, chat_id, session_id, message):
+    """Report model changes made from another client (e.g. the PC TUI).
+
+    Both clients share one OpenCode session, so a model switch on the PC also
+    changes the model Telegram talks to. Suppress the event when it was caused
+    by a bridge request recorded in pending_model_switch.
+    """
+    new_ref = model_ref(message.get("model"))
+    old_ref = model_ref(message.get("previous"))
+    with lock:
+        pending = state.get("pending_model_switch") or {}
+        if pending.get("session") == session_id and pending.get("model") == new_ref:
+            state["pending_model_switch"] = None
+            save_state(state)
+            return
+    tg.send(chat_id, f"⚙️ Модель сессии изменена: {old_ref} → {new_ref}\n"
+                     "/model — список моделей")
+    log(f"external model switch {session_id}: {old_ref} -> {new_ref}")
+
+
 def available_models():
     data = oc(["api", "get", "/api/model"]).get("data") or []
     return sorted(data, key=lambda item: (
         item.get("providerID") or "", item.get("id") or ""))
+
+
+def selected_models():
+    """Only the curated models, not the whole provider catalog.
+
+    A custom model entry in opencode.json defines its own id, so its id
+    differs from modelID; catalog models have id == modelID. On top of that
+    the subscription provider (opencode-go) is always curated, so it is kept
+    even though its entries come from the catalog.
+    """
+    models = available_models()
+    picked = [item for item in models
+              if item.get("id") != item.get("modelID")
+              or item.get("providerID") in ("opencode-go", "zai-coding-plan")]
+    return sorted_models(picked or models)
+
+
+# Display order of providers; unknown providers go after these, alphabetically.
+PROVIDER_ORDER = ["opencode", "opencode-go", "zai-coding-plan", "kimi"]
+
+
+def provider_rank(provider_id):
+    provider_id = provider_id or ""
+    return (PROVIDER_ORDER.index(provider_id)
+            if provider_id in PROVIDER_ORDER else len(PROVIDER_ORDER))
+
+
+def model_is_free(item):
+    """Free = every cost entry has zero input and output prices.
+
+    When the API reports no cost at all, fall back to the model id/name:
+    gateway entries like "...:free" or "...contributor" are free tiers.
+    """
+    costs = item.get("cost") or []
+    if costs:
+        return all((entry.get("input") or 0) == 0
+                   and (entry.get("output") or 0) == 0 for entry in costs)
+    text = f"{item.get('id') or ''} {item.get('name') or ''}".lower()
+    return "free" in text or "contributor" in text
+
+
+def sorted_models(models):
+    """Group by provider (PROVIDER_ORDER first), free models before paid."""
+    return sorted(models, key=lambda item: (
+        provider_rank(item.get("providerID")),
+        0 if model_is_free(item) else 1,
+        item.get("id") or ""))
+
+
+MODEL_PAGE_SIZE = 8
+
+
+def model_reference(item):
+    return f"{item.get('providerID') or '?'}/{item.get('id') or '?'}"
+
+
+def model_label(item):
+    name = item.get("name") or ""
+    reference = model_reference(item)
+    return f"{reference} — {name}" if name else reference
+
+
+def models_view(state, session_id, page=0):
+    """Build (text, keyboard) for a page of selected models.
+
+    Button payloads carry list indices, never model ids, to stay under
+    Telegram's 64-byte callback_data limit.
+    """
+    models = selected_models()
+    if not models:
+        return "Модели не найдены.", None
+    current = session_info(session_id).get("model") or {}
+    current_ref = model_ref(current)
+    page_size = MODEL_PAGE_SIZE
+    pages = max(1, (len(models) + page_size - 1) // page_size)
+    page = min(max(0, int(page or 0)), pages - 1)
+    start = page * page_size
+    lines = [
+        f"Текущая модель: {current_ref}",
+        f"Моделей: {len(models)} · страница {page + 1}/{pages}",
+        "Выберите модель кнопкой или: /model set <providerID>/<modelID>",
+        "",
+    ]
+    keyboard = []
+    previous_provider = None
+    for offset, item in enumerate(models[start:start + page_size]):
+        index = start + offset
+        provider = item.get("providerID") or "?"
+        if provider != previous_provider:
+            lines.append(f"— {provider} —")
+            previous_provider = provider
+        free = " · free" if model_is_free(item) else ""
+        marker = "→ " if model_reference(item) == current_ref else ""
+        lines.append(f"{marker}{index + 1}. {model_label(item)}{free}")
+        title = (item.get("name") or item.get("id") or model_reference(item))
+        prefix = "✓ " if model_reference(item) == current_ref else ""
+        suffix = " 🆓" if model_is_free(item) else ""
+        keyboard.append([{
+            "text": f"{prefix}{index + 1}. {title}{suffix}"[:64],
+            "callback_data": f"ms:{index}",
+        }])
+    navigation = []
+    if page > 0:
+        navigation.append({"text": "⬅️", "callback_data": f"mp:{page - 1}"})
+    if page + 1 < pages:
+        navigation.append({"text": "➡️", "callback_data": f"mp:{page + 1}"})
+    if navigation:
+        keyboard.append(navigation)
+    return "\n".join(lines), {"inline_keyboard": keyboard}
+
+
+def model_callback(data, state, tg, query):
+    """Handle model-list button presses; returns True when handled."""
+    if not data.startswith(("ms:", "mp:")):
+        return False
+    chat_id = query["message"]["chat"]["id"]
+    message_id = query["message"]["message_id"]
+    session_id = state.get("session_id")
+    if not session_id:
+        tg.call("answerCallbackQuery", {
+            "callback_query_id": query["id"], "text": "сессии ещё нет"})
+        return True
+    if data.startswith("mp:"):
+        try:
+            page = int(data.split(":", 1)[1])
+        except ValueError:
+            page = 0
+        try:
+            text, keyboard = models_view(state, session_id, page)
+            answer = "ok"
+        except Exception as error:  # noqa: BLE001
+            text, keyboard = f"Не удалось получить модели: {error}", None
+            answer = "ошибка"
+        tg.call("answerCallbackQuery", {
+            "callback_query_id": query["id"], "text": answer})
+        if text:
+            try:
+                tg.call("editMessageText", {
+                    "chat_id": chat_id, "message_id": message_id,
+                    "text": text,
+                    "reply_markup": keyboard or {"inline_keyboard": []},
+                })
+            except Exception as error:  # noqa: BLE001
+                log(f"model callback edit failed: {error}")
+                tg.send(chat_id, text, keyboard)
+        return True
+    try:
+        models = selected_models()
+        item = models[int(data.split(":", 1)[1])]
+    except (ValueError, IndexError):
+        tg.call("answerCallbackQuery", {
+            "callback_query_id": query["id"], "text": "модель устарела"})
+        return True
+    provider_id = item.get("providerID") or ""
+    model_id = item.get("id") or ""
+    try:
+        requested, actual = apply_session_model(state, session_id, provider_id, model_id)
+    except Exception as error:  # noqa: BLE001
+        tg.call("answerCallbackQuery", {
+            "callback_query_id": query["id"], "text": "не удалось"})
+        tg.send(chat_id, f"Не удалось сменить модель: {error}")
+        return True
+    text = model_switch_reply(requested, actual, item.get("name") or "")
+    log(f"model switch {session_id} -> {provider_id}/{model_id} (actual {actual})")
+    tg.call("answerCallbackQuery", {
+        "callback_query_id": query["id"], "text": "модель выбрана"})
+    try:
+        tg.call("editMessageText", {
+            "chat_id": chat_id, "message_id": message_id,
+            "text": text, "reply_markup": {"inline_keyboard": []},
+        })
+    except Exception as error:  # noqa: BLE001
+        log(f"model select edit failed: {error}")
+        tg.send(chat_id, text)
+    return True
 
 
 def set_session_agent(session_id, agent):
@@ -1284,28 +1526,20 @@ def handle_command(text, state, tg, chat_id):
                 request = request[4:].strip()
             if "/" in request:
                 provider_id, model_id = request.split("/", 1)
+                provider_id, model_id = provider_id.strip(), model_id.strip()
                 try:
-                    set_session_model(session_id, provider_id.strip(), model_id.strip())
-                    tg.send(chat_id, f"Модель: {provider_id.strip()}/{model_id.strip()}")
-                    log(f"model switch {session_id} -> {provider_id}/{model_id}")
+                    requested, actual = apply_session_model(
+                        state, session_id, provider_id, model_id)
+                    tg.send(chat_id, model_switch_reply(requested, actual))
+                    log(f"model switch {session_id} -> {provider_id}/{model_id} "
+                        f"(actual {actual})")
                 except Exception as error:  # noqa: BLE001
                     tg.send(chat_id, f"Не удалось сменить модель: {error}")
             else:
                 try:
-                    info = session_info(session_id)
-                    current = info.get("model") or {}
-                    lines = ["Текущая модель: "
-                             f"{current.get('providerID', '?')}/{current.get('id', '?')}"]
-                    lines.append("Сменить: /model set <providerID>/<modelID>")
-                    models = available_models()
-                    favorite = [item for item in models
-                                if item.get("providerID") == "opencode-go"][:12]
-                    if not favorite:
-                        favorite = models[:12]
-                    lines.append("Доступные (первые 12):")
-                    lines.extend(f"  {item.get('providerID')}/{item.get('id')}"
-                                 f" — {item.get('name') or ''}" for item in favorite)
-                    tg.send(chat_id, "\n".join(lines))
+                    page = int(request) - 1 if request.isdigit() else 0
+                    text, keyboard = models_view(state, session_id, page)
+                    tg.send(chat_id, text, keyboard)
                 except Exception as error:  # noqa: BLE001
                     tg.send(chat_id, f"Не удалось получить модели: {error}")
     elif command == "/agent":
@@ -1521,7 +1755,7 @@ HELP = (
     "/status — состояние и последние сообщения\n"
     "/context — модель, токены, кэш и стоимость сессии\n"
     "/sessions [страница] — список сессий и переключение\n"
-    "/model [set provider/id] — посмотреть или сменить модель\n"
+    "/model [страница|set provider/id] — список моделей кнопками или смена\n"
     "/agent [имя] — посмотреть или сменить агента\n"
     "/history [n] — история с откатом и fork\n"
     "/form [токен ключ=значение] — ответ на вопрос агента\n"
@@ -1605,6 +1839,8 @@ def main():
                 if browser_callback(data, state, tg, query):
                     continue
                 if session_callback(data, state, tg, query):
+                    continue
+                if model_callback(data, state, tg, query):
                     continue
                 if form_callback(data, state, tg, query):
                     continue
@@ -1802,6 +2038,8 @@ def relay_messages(state, tg, lock):
             # advancing the cursor would skip the rest forever. Only the newest
             # message can still be streaming; revisit it on the next poll.
             break
+        if message.get("type") == "model-switched":
+            handle_model_switched(state, tg, lock, chat_id, session_id, message)
         text = render(message)
         if text and message.get("type") == "assistant":
             tg.send(chat_id, text)
